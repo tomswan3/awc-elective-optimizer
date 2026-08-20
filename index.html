@@ -110,14 +110,18 @@ function summarize(students, assignment, w, restricted) {
     }
   });
   const n = students.length;
+  // "choice 4 or worse": ranks 4+, plus unlisted and AVOID placements
+  const worse4 = rankCounts.slice(3).reduce((a, b) => a + b, 0) + unlisted + avoided;
   return {
     rankCounts,
     unlisted,
     avoided,
     violations,
     total,
+    worse4,
     pctFirst: n ? (100 * rankCounts[0]) / n : 0,
     pctTop2: n ? (100 * (rankCounts[0] + (rankCounts[1] || 0))) / n : 0,
+    pctWorse4: n ? (100 * worse4) / n : 0,
   };
 }
 
@@ -374,6 +378,7 @@ function ElectiveOptimizer() {
         Optimized: c,
         Sequential: result.seqSum.rankCounts[idx + 1],
       })),
+      { Metric: "Choice 4 or worse (incl. unlisted/avoid)", Optimized: result.optSum.worse4, Sequential: result.seqSum.worse4 },
       { Metric: "Unlisted elective", Optimized: result.optSum.unlisted, Sequential: result.seqSum.unlisted },
       { Metric: "Placed in AVOID", Optimized: result.optSum.avoided, Sequential: result.seqSum.avoided },
       { Metric: "Intl restriction violations", Optimized: result.optSum.violations, Sequential: result.seqSum.violations },
@@ -581,6 +586,21 @@ function ElectiveOptimizer() {
                 <Stat label="1st choice (sequential)" value={`${result.seqSum.pctFirst.toFixed(1)}%`} accent={S.sub} />
                 <Stat label="Top-2 (optimized)" value={`${result.optSum.pctTop2.toFixed(1)}%`} accent={S.green} />
                 <Stat label="Top-2 (sequential)" value={`${result.seqSum.pctTop2.toFixed(1)}%`} accent={S.sub} />
+                <Stat
+                  label="Choice 4+ (optimized)"
+                  value={`${result.optSum.worse4} (${result.optSum.pctWorse4.toFixed(1)}%)`}
+                  accent={result.optSum.worse4 === 0 ? S.green : S.amber}
+                />
+                <Stat
+                  label="Choice 4+ (sequential)"
+                  value={`${result.seqSum.worse4} (${result.seqSum.pctWorse4.toFixed(1)}%)`}
+                  accent={S.sub}
+                />
+                <Stat
+                  label="Choice 4+ delta"
+                  value={`${result.seqSum.worse4 - result.optSum.worse4 >= 0 ? "−" : "+"}${Math.abs(result.seqSum.worse4 - result.optSum.worse4)} students`}
+                  accent={result.seqSum.worse4 - result.optSum.worse4 > 0 ? S.green : S.red}
+                />
                 <Stat
                   label="Intl violations (opt / seq)"
                   value={`${result.optSum.violations} / ${result.seqSum.violations}`}
