@@ -276,7 +276,7 @@ function ElectiveOptimizer() {
   const [parseError, setParseError] = useState("");
   const [cap, setCap] = useState(13);
   const [weights, setWeights] = useState({
-    choices: [0, 1, 15, 30, 50, 75, 105],
+    choices: [0, 15, 25, 35, 50, 75, 105],
     unlisted: 400,
     avoid: 5000,
   });
@@ -320,7 +320,7 @@ function ElectiveOptimizer() {
           const prefLen = st[0].prefs.length;
           setWeights((w) => {
             if (w.choices.length === prefLen) return w;
-            const base = [0, 1, 15, 30, 50, 75, 105, 140, 180, 225];
+            const base = [0, 15, 25, 35, 50, 75, 105, 140, 180, 225];
             return { ...w, choices: base.slice(0, prefLen) };
           });
         }
@@ -509,7 +509,7 @@ function ElectiveOptimizer() {
             <div>
               <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 4 }}>Penalty weights</div>
               <div style={{ fontSize: 12, color: S.sub, marginBottom: 10 }}>
-                Lower = better outcome. The optimizer minimizes total penalty; the near-zero cost of choices 1–2 and the steep jump at choice 3+ forces first/second-choice placement. AVOID is effectively prohibited. International → US-only elective is a hard block (not editable).
+                Lower = better outcome. The optimizer minimizes total penalty; the zero cost of choice 1 and the escalating cost of each step down forces top-choice placement. AVOID is effectively prohibited. International → US-only elective is a hard block (not editable).
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
                 {weights.choices.map((c, i) => (
