@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Elective Assignment Optimizer</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>body { margin: 0; }</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useMemo, useRef } = React;
+
+/* ============================================================
+   ELECTIVE ASSIGNMENT OPTIMIZER
+   Data format: each row = 1 student.
+   Cols 1..7 = elective preferences in order. Col 8 = elective to AVOID.
+   Last col (optional) = International flag: Yes / No.
+   A "T" adjacent to an elective number (e.g. 8T) marks that elective
+   as restricted — International officers can never be assigned to it.
+   Optional leading name column (non-numeric) is auto-detected.
+   ============================================================ */
+
+const BLOCK = 10000000; // hard-block penalty: international -> restricted elective
+
+// ---------- Hungarian algorithm (Jonker-Volgenant style, O(n^3)) ----------
+function solveAssignment(cost, n, m) {
+  const INF = Number.POSITIVE_INFINITY;
+  const u = new Float64Array(n + 1);
+  const v = new Float64Array(m + 1);
+  const p = new Int32Array(m + 1);
+  const way = new Int32Array(m + 1);
+  for (let i = 1; i <= n; i++) {
+    p[0] = i;
+    let j0 = 0;
+    const minv = new Float64Array(m + 1).fill(INF);
+    const used = new Uint8Array(m + 1);
+    do {
+      used[j0] = 1;
+      const i0 = p[j0];
+      let delta = INF;
+      let j1 = 0;
+      for (let j = 1; j <= m; j++) {
+        if (!used[j]) {
+          const cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+          if (cur < minv[j]) {
+            minv[j] = cur;
+            way[j] = j0;
+          }
+          if (minv[j] < delta) {
+            delta = minv[j];
+            j1 = j;
+          }
+        }
+      }
+      for (let j = 0; j <= m; j++) {
+        if (used[j]) {
+          u[p[j]] += delta;
+          v[j] -= delta;
+        } else {
+          minv[j] -= delta;
+        }
+      }
+      j0 = j1;
+    } while (p[j0] !== 0);
+    do {
+      const j1 = way[j0];
+      p[j0] = p[j1];
+      j0 = j1;
+    } while (j0);
+  }
+  const ans = new Int32Array(n).fill(-1);
+  for (let j = 1; j <= m; j++) if (p[j] > 0) ans[p[j] - 1] = j - 1;
+  return ans;
+}
+
+// ---------- Scoring helpers ----------
+function rankOf(student, elective) {
+  return student.prefs.indexOf(elective);
+}
+
+function costOf(student, elective, w, restricted) {
+  if (student.intl && restricted.has(elective)) return BLOCK;
+  if (elective === student.avoid) return w.avoid;
+  const r = rankOf(student, elective);
+  if (r === -1) return w.unlisted;
+  return w.choices[r];
+}
+
+function summarize(students, assignment, w, restricted) {
+  const rankCounts = new Array(w.choices.length).fill(0);
+  let unlisted = 0;
+  let avoided = 0;
+  let violations = 0;
+  let total = 0;
+  assignment.forEach((e, i) => {
+    const s = students[i];
+    total += costOf(s, e, w, restricted);
+    if (s.intl && restricted.has(e)) violations++;
+    if (e === s.avoid) avoided++;
+    else {
+      const r = rankOf(s, e);
+      if (r === -1) unlisted++;
+      else rankCounts[r]++;
+    }
+  });
+  const n = students.length;
+  return {
+    rankCounts,
+    unlisted,
+    avoided,
+    violations,
+    total,
+    pctFirst: n ? (100 * rankCounts[0]) / n : 0,
+    pctTop2: n ? (100 * (rankCounts[0] + (rankCounts[1] || 0))) / n : 0,
+  };
+}
+
+// ---------- Baseline: sequential order-of-file draft ----------
+function sequentialAssign(students, electives, cap, restricted) {
+  const fill = {};
+  electives.forEach((e) => (fill[e] = 0));
+  const eligible = (s, e) => !(s.intl && restricted.has(e));
+  return students.map((s) => {
+    for (const e of s.prefs) {
+      if (eligible(s, e) && fill[e] < cap) {
+        fill[e]++;
+        return e;
+      }
+    }
+    for (const e of electives) {
+      if (eligible(s, e) && e !== s.avoid && fill[e] < cap) {
+        fill[e]++;
+        return e;
+      }
+    }
+    for (const e of electives) {
+      if (eligible(s, e) && fill[e] < cap) {
+        fill[e]++;
+        return e;
+      }
+    }
+    return -1;
+  });
+}
+
+// ---------- Optimizer: Hungarian over seat-expanded electives ----------
+function optimize(students, electives, cap, w, restricted) {
+  const seats = [];
+  electives.forEach((e) => {
+    for (let k = 0; k < cap; k++) seats.push(e);
+  });
+  const n = students.length;
+  const m = seats.length;
+  const cost = students.map((s) => seats.map((e) => costOf(s, e, w, restricted)));
+  const seatAssign = solveAssignment(cost, n, m);
+  return Array.from(seatAssign).map((sj) => seats[sj]);
+}
+
+// ---------- Parsing ----------
+const ELECTIVE_RE = /^T?\d+T?$/i;
+const YESNO_RE = /^(yes|no|y|n)$/i;
+
+function parseRows(rows) {
+  const clean = rows
+    .map((r) => (Array.isArray(r) ? r.map((c) => (c == null ? "" : String(c).trim())) : []))
+    .filter((r) => r.some((c) => c !== ""));
+  if (!clean.length) return { students: [], restricted: new Set(), error: "No data found in file." };
+
+  const isElective = (v) => ELECTIVE_RE.test(v);
+  const isYesNo = (v) => YESNO_RE.test(v);
+
+  // Drop a header row if its cells are mostly neither elective tokens nor yes/no
+  let body = clean;
+  const firstRowValid = clean[0].filter((c) => isElective(c) || isYesNo(c)).length;
+  if (firstRowValid < clean[0].length / 2 && clean.length > 1) body = clean.slice(1);
+
+  // Name column: first col not elective-like for most rows
+  const nonElCol0 = body.filter((r) => r[0] !== "" && !isElective(r[0])).length;
+  const hasNames = nonElCol0 > body.length / 2;
+
+  // International column: last non-empty col yes/no for most rows
+  const lastVals = body.map((r) => {
+    const nz = r.filter((c) => c !== "");
+    return nz[nz.length - 1] || "";
+  });
+  const hasIntl = lastVals.filter(isYesNo).length > body.length / 2;
+
+  const restricted = new Set();
+  const students = [];
+  for (let i = 0; i < body.length; i++) {
+    let cells = body[i].filter((c) => c !== "");
+    const name = hasNames ? cells[0] : `Student ${i + 1}`;
+    if (hasNames) cells = cells.slice(1);
+    let intl = false;
+    if (hasIntl) {
+      intl = /^(yes|y)$/i.test(cells[cells.length - 1]);
+      cells = cells.slice(0, cells.length - 1);
+    }
+    const nums = [];
+    for (const c of cells) {
+      if (!isElective(c)) {
+        return { students: [], restricted: new Set(), error: `Row ${i + 1}: "${c}" is not a valid elective value.` };
+      }
+      const n = Number(c.replace(/T/gi, ""));
+      if (/T/i.test(c)) restricted.add(n);
+      nums.push(n);
+    }
+    if (nums.length < 2) {
+      return { students: [], restricted: new Set(), error: `Row ${i + 1}: expected at least 2 elective columns.` };
+    }
+    const avoid = nums[nums.length - 1];
+    const prefs = nums.slice(0, nums.length - 1);
+    students.push({ name, prefs, avoid, intl });
+  }
+  return { students, restricted, error: null };
+}
+
+// ---------- Small UI atoms ----------
+const S = {
+  ink: "#17212B",
+  sub: "#5B6B7A",
+  line: "#D5DCE3",
+  paper: "#F4F6F8",
+  card: "#FFFFFF",
+  blue: "#28567F",
+  blueDeep: "#1C3D5A",
+  amber: "#B26A00",
+  green: "#256E45",
+  red: "#A0332C",
+  mono: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
+};
+
+function Stat({ label, value, accent }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+      <span style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: S.sub }}>{label}</span>
+      <span style={{ fontFamily: S.mono, fontSize: 22, fontWeight: 700, color: accent || S.ink }}>{value}</span>
+    </div>
+  );
+}
+
+function BarPair({ label, opt, seq, max, danger }) {
+  const w = (v) => (max ? Math.max(v > 0 ? 2 : 0, (100 * v) / max) : 0);
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "84px 1fr", gap: 8, alignItems: "center" }}>
+      <span style={{ fontSize: 12, color: S.sub, textAlign: "right", fontFamily: S.mono }}>{label}</span>
+      <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ height: 12, width: `${w(opt)}%`, background: danger ? S.red : S.blue, borderRadius: 2, transition: "width .4s" }} />
+          <span style={{ fontFamily: S.mono, fontSize: 11, color: S.ink }}>{opt}</span>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ height: 12, width: `${w(seq)}%`, background: danger ? "#D9A09B" : "#A9BFD3", borderRadius: 2, transition: "width .4s" }} />
+          <span style={{ fontFamily: S.mono, fontSize: 11, color: S.sub }}>{seq}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- Main app ----------
+function ElectiveOptimizer() {
+  const [students, setStudents] = useState([]);
+  const [restricted, setRestricted] = useState(new Set());
+  const [fileName, setFileName] = useState("");
+  const [parseError, setParseError] = useState("");
+  const [cap, setCap] = useState(13);
+  const [weights, setWeights] = useState({
+    choices: [0, 1, 15, 30, 50, 75, 105],
+    unlisted: 400,
+    avoid: 5000,
+  });
+  const [result, setResult] = useState(null);
+  const [running, setRunning] = useState(false);
+  const fileRef = useRef(null);
+
+  const electives = useMemo(() => {
+    const set = new Set();
+    students.forEach((s) => {
+      s.prefs.forEach((p) => set.add(p));
+      set.add(s.avoid);
+    });
+    restricted.forEach((e) => set.add(e));
+    return Array.from(set).sort((a, b) => a - b);
+  }, [students, restricted]);
+
+  const intlCount = useMemo(() => students.filter((s) => s.intl).length, [students]);
+  const capacityOk = students.length <= electives.length * cap;
+  const intlSeats = (electives.length - restricted.size) * cap;
+  const intlOk = intlCount <= intlSeats;
+
+  function handleFile(file) {
+    setParseError("");
+    setResult(null);
+    setFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const wb = XLSX.read(ev.target.result, { type: "array" });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
+        const { students: st, restricted: rs, error } = parseRows(rows);
+        if (error) {
+          setParseError(error);
+          setStudents([]);
+          setRestricted(new Set());
+        } else {
+          setStudents(st);
+          setRestricted(rs);
+          const prefLen = st[0].prefs.length;
+          setWeights((w) => {
+            if (w.choices.length === prefLen) return w;
+            const base = [0, 1, 15, 30, 50, 75, 105, 140, 180, 225];
+            return { ...w, choices: base.slice(0, prefLen) };
+          });
+        }
+      } catch (e) {
+        setParseError("Could not read that file. Use .xlsx, .csv, or tab-separated .txt.");
+        setStudents([]);
+        setRestricted(new Set());
+      }
+    };
+    reader.readAsArrayBuffer(file);
+  }
+
+  function run() {
+    if (!students.length || !capacityOk || !intlOk) return;
+    setRunning(true);
+    setTimeout(() => {
+      const opt = optimize(students, electives, cap, weights, restricted);
+      const seq = sequentialAssign(students, electives, cap, restricted);
+      setResult({
+        opt,
+        seq,
+        optSum: summarize(students, opt, weights, restricted),
+        seqSum: summarize(students, seq, weights, restricted),
+      });
+      setRunning(false);
+    }, 30);
+  }
+
+  function labelRank(s, e) {
+    if (s.intl && restricted.has(e)) return "VIOLATION";
+    if (e === s.avoid) return "AVOID";
+    const r = rankOf(s, e);
+    return r === -1 ? "unlisted" : r + 1;
+  }
+
+  function fmtElective(e) {
+    return restricted.has(e) ? `${e}T` : `${e}`;
+  }
+
+  function exportXlsx() {
+    if (!result) return;
+    const rows = students.map((s, i) => ({
+      Student: s.name,
+      International: s.intl ? "Yes" : "No",
+      "Optimized Elective": fmtElective(result.opt[i]),
+      "Optimized Choice #": labelRank(s, result.opt[i]),
+      "Sequential Elective": fmtElective(result.seq[i]),
+      "Sequential Choice #": labelRank(s, result.seq[i]),
+      "Avoid Elective": fmtElective(s.avoid),
+    }));
+    const summary = [
+      { Metric: "Got 1st choice", Optimized: result.optSum.rankCounts[0], Sequential: result.seqSum.rankCounts[0] },
+      ...result.optSum.rankCounts.slice(1).map((c, idx) => ({
+        Metric: `Got choice ${idx + 2}`,
+        Optimized: c,
+        Sequential: result.seqSum.rankCounts[idx + 1],
+      })),
+      { Metric: "Unlisted elective", Optimized: result.optSum.unlisted, Sequential: result.seqSum.unlisted },
+      { Metric: "Placed in AVOID", Optimized: result.optSum.avoided, Sequential: result.seqSum.avoided },
+      { Metric: "Intl restriction violations", Optimized: result.optSum.violations, Sequential: result.seqSum.violations },
+      { Metric: "Total penalty", Optimized: result.optSum.total, Sequential: result.seqSum.total },
+    ];
+    const roster = electives.map((e) => ({
+      Elective: fmtElective(e),
+      Restricted: restricted.has(e) ? "US-only" : "",
+      "Optimized Count": result.opt.filter((x) => x === e).length,
+      "Optimized Intl Count": result.opt.filter((x, i) => x === e && students[i].intl).length,
+      "Sequential Count": result.seq.filter((x) => x === e).length,
+      Capacity: cap,
+    }));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), "Assignments");
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summary), "Summary");
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(roster), "Elective Fill");
+    XLSX.writeFile(wb, "elective-assignments.xlsx");
+  }
+
+  const maxBar = result
+    ? Math.max(
+        ...result.optSum.rankCounts,
+        ...result.seqSum.rankCounts,
+        result.optSum.unlisted,
+        result.seqSum.unlisted,
+        result.optSum.avoided,
+        result.seqSum.avoided,
+        1
+      )
+    : 1;
+
+  const inputStyle = {
+    width: 64,
+    padding: "6px 8px",
+    border: `1px solid ${S.line}`,
+    borderRadius: 4,
+    fontFamily: S.mono,
+    fontSize: 13,
+    color: S.ink,
+    background: "#FFF",
+  };
+
+  return (
+    <div style={{ minHeight: "100vh", background: S.paper, color: S.ink, fontFamily: "'Inter', system-ui, sans-serif" }}>
+      <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
+
+      <header style={{ background: S.blueDeep, color: "#EAF1F7", padding: "18px 24px", display: "flex", alignItems: "baseline", gap: 14, flexWrap: "wrap" }}>
+        <h1 style={{ margin: 0, fontSize: 18, fontWeight: 700, letterSpacing: "0.04em", textTransform: "uppercase" }}>
+          Elective Assignment Optimizer
+        </h1>
+        <span style={{ fontFamily: S.mono, fontSize: 12, opacity: 0.75 }}>
+          optimal matching vs. order-of-file draft
+        </span>
+      </header>
+
+      <main style={{ maxWidth: 1080, margin: "0 auto", padding: "24px 16px", display: "grid", gap: 20 }}>
+        {/* ---------- INPUT ---------- */}
+        <section style={{ background: S.card, border: `1px solid ${S.line}`, borderRadius: 8, padding: 20, display: "grid", gap: 18 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "center" }}>
+            <button
+              onClick={() => fileRef.current?.click()}
+              style={{
+                padding: "10px 18px", background: S.blue, color: "#FFF", border: "none",
+                borderRadius: 6, fontSize: 14, fontWeight: 600, cursor: "pointer",
+              }}
+            >
+              Choose data file
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".xlsx,.xls,.csv,.txt,.tsv"
+              style={{ display: "none" }}
+              onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])}
+            />
+            <span style={{ fontFamily: S.mono, fontSize: 13, color: fileName ? S.ink : S.sub }}>
+              {fileName || "No file loaded — .xlsx, .csv, or tab-separated .txt"}
+            </span>
+          </div>
+
+          <p style={{ margin: 0, fontSize: 13, color: S.sub, lineHeight: 1.5 }}>
+            Each row is one student. Columns 1–7 are elective preferences in order; the next column is the elective that student must <strong>avoid</strong>; an optional final column marks <strong>International (Yes/No)</strong>. A "T" next to an elective number (e.g. 8T) flags that elective as US-only — International officers are hard-blocked from it. A leading name column is detected automatically.
+          </p>
+
+          {parseError && (
+            <div style={{ padding: "10px 12px", background: "#FBEDEC", border: `1px solid ${S.red}`, borderRadius: 6, color: S.red, fontSize: 13 }}>
+              {parseError}
+            </div>
+          )}
+
+          {students.length > 0 && (
+            <div style={{ display: "flex", gap: 28, flexWrap: "wrap" }}>
+              <Stat label="Students" value={students.length} />
+              <Stat label="International" value={intlCount} accent={S.blue} />
+              <Stat label="Electives" value={electives.length} />
+              <Stat
+                label="US-only (T)"
+                value={restricted.size ? Array.from(restricted).sort((a, b) => a - b).map((e) => `${e}T`).join(" ") : "none"}
+                accent={S.amber}
+              />
+              <Stat label="Seats" value={electives.length * cap} accent={capacityOk ? S.green : S.red} />
+            </div>
+          )}
+
+          {!intlOk && students.length > 0 && (
+            <div style={{ padding: "10px 12px", background: "#FBEDEC", border: `1px solid ${S.red}`, borderRadius: 6, color: S.red, fontSize: 13 }}>
+              {intlCount} International officers exceed the {intlSeats} seats available in non-restricted electives.
+            </div>
+          )}
+
+          {/* Constraint + weights */}
+          <div style={{ borderTop: `1px solid ${S.line}`, paddingTop: 16, display: "grid", gap: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <label style={{ fontSize: 13, fontWeight: 600 }}>Max students per elective</label>
+              <input
+                type="number" min={1} value={cap}
+                onChange={(e) => { setCap(Math.max(1, Number(e.target.value) || 1)); setResult(null); }}
+                style={inputStyle}
+              />
+              {!capacityOk && students.length > 0 && (
+                <span style={{ fontSize: 12, color: S.red }}>
+                  Not enough seats — raise the cap or check the data.
+                </span>
+              )}
+            </div>
+
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 4 }}>Penalty weights</div>
+              <div style={{ fontSize: 12, color: S.sub, marginBottom: 10 }}>
+                Lower = better outcome. The optimizer minimizes total penalty; the near-zero cost of choices 1–2 and the steep jump at choice 3+ forces first/second-choice placement. AVOID is effectively prohibited. International → US-only elective is a hard block (not editable).
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+                {weights.choices.map((c, i) => (
+                  <div key={i} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                    <span style={{ fontSize: 11, color: S.sub, fontFamily: S.mono }}>choice {i + 1}</span>
+                    <input
+                      type="number" value={c}
+                      onChange={(e) => {
+                        const v = Number(e.target.value) || 0;
+                        setWeights((w) => ({ ...w, choices: w.choices.map((x, j) => (j === i ? v : x)) }));
+                        setResult(null);
+                      }}
+                      style={inputStyle}
+                    />
+                  </div>
+                ))}
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <span style={{ fontSize: 11, color: S.amber, fontFamily: S.mono }}>unlisted</span>
+                  <input
+                    type="number" value={weights.unlisted}
+                    onChange={(e) => { setWeights((w) => ({ ...w, unlisted: Number(e.target.value) || 0 })); setResult(null); }}
+                    style={{ ...inputStyle, borderColor: S.amber }}
+                  />
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <span style={{ fontSize: 11, color: S.red, fontFamily: S.mono }}>avoid</span>
+                  <input
+                    type="number" value={weights.avoid}
+                    onChange={(e) => { setWeights((w) => ({ ...w, avoid: Number(e.target.value) || 0 })); setResult(null); }}
+                    style={{ ...inputStyle, borderColor: S.red }}
+                  />
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <span style={{ fontSize: 11, color: S.red, fontFamily: S.mono }}>intl → US-only</span>
+                  <input value="BLOCKED" disabled style={{ ...inputStyle, width: 84, borderColor: S.red, color: S.red, fontWeight: 700, background: "#FBEDEC" }} />
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <button
+                onClick={run}
+                disabled={!students.length || !capacityOk || !intlOk || running}
+                style={{
+                  padding: "12px 28px",
+                  background: !students.length || !capacityOk || !intlOk ? S.line : S.green,
+                  color: "#FFF", border: "none", borderRadius: 6,
+                  fontSize: 15, fontWeight: 700, cursor: students.length && capacityOk && intlOk ? "pointer" : "not-allowed",
+                  letterSpacing: "0.03em",
+                }}
+              >
+                {running ? "Solving…" : "Run assignment"}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* ---------- RESULTS ---------- */}
+        {result && (
+          <>
+            <section style={{ background: S.card, border: `1px solid ${S.line}`, borderRadius: 8, padding: 20, display: "grid", gap: 18 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+                <h2 style={{ margin: 0, fontSize: 15, textTransform: "uppercase", letterSpacing: "0.06em" }}>Results</h2>
+                <button
+                  onClick={exportXlsx}
+                  style={{ padding: "8px 16px", background: S.blueDeep, color: "#FFF", border: "none", borderRadius: 6, fontSize: 13, fontWeight: 600, cursor: "pointer" }}
+                >
+                  Export .xlsx
+                </button>
+              </div>
+
+              <div style={{ display: "flex", gap: 28, flexWrap: "wrap" }}>
+                <Stat label="1st choice (optimized)" value={`${result.optSum.pctFirst.toFixed(1)}%`} accent={S.green} />
+                <Stat label="1st choice (sequential)" value={`${result.seqSum.pctFirst.toFixed(1)}%`} accent={S.sub} />
+                <Stat label="Top-2 (optimized)" value={`${result.optSum.pctTop2.toFixed(1)}%`} accent={S.green} />
+                <Stat label="Top-2 (sequential)" value={`${result.seqSum.pctTop2.toFixed(1)}%`} accent={S.sub} />
+                <Stat
+                  label="Intl violations (opt / seq)"
+                  value={`${result.optSum.violations} / ${result.seqSum.violations}`}
+                  accent={result.optSum.violations === 0 ? S.green : S.red}
+                />
+              </div>
+
+              <div style={{ display: "grid", gap: 8 }}>
+                <div style={{ display: "flex", gap: 16, fontSize: 12, color: S.sub }}>
+                  <span><span style={{ display: "inline-block", width: 10, height: 10, background: S.blue, borderRadius: 2, marginRight: 5 }} />Optimized</span>
+                  <span><span style={{ display: "inline-block", width: 10, height: 10, background: "#A9BFD3", borderRadius: 2, marginRight: 5 }} />Sequential draft</span>
+                </div>
+                {result.optSum.rankCounts.map((c, i) => (
+                  <BarPair key={i} label={`choice ${i + 1}`} opt={c} seq={result.seqSum.rankCounts[i]} max={maxBar} />
+                ))}
+                <BarPair label="unlisted" opt={result.optSum.unlisted} seq={result.seqSum.unlisted} max={maxBar} danger />
+                <BarPair label="AVOID" opt={result.optSum.avoided} seq={result.seqSum.avoided} max={maxBar} danger />
+              </div>
+            </section>
+
+            <section style={{ background: S.card, border: `1px solid ${S.line}`, borderRadius: 8, padding: 20 }}>
+              <h2 style={{ margin: "0 0 12px", fontSize: 15, textTransform: "uppercase", letterSpacing: "0.06em" }}>Elective fill (optimized)</h2>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {electives.map((e) => {
+                  const n = result.opt.filter((x) => x === e).length;
+                  const isT = restricted.has(e);
+                  return (
+                    <div key={e} style={{
+                      fontFamily: S.mono, fontSize: 12, padding: "6px 10px",
+                      border: `1px solid ${isT ? S.red : n === cap ? S.amber : S.line}`, borderRadius: 4,
+                      background: n === cap ? "#FBF3E4" : "#FAFBFC",
+                    }}>
+                      E{fmtElective(e)}: {n}/{cap}
+                    </div>
+                  );
+                })}
+              </div>
+              <div style={{ fontSize: 11, color: S.sub, marginTop: 8 }}>Red border = US-only elective (International officers blocked).</div>
+            </section>
+
+            <section style={{ background: S.card, border: `1px solid ${S.line}`, borderRadius: 8, padding: 20 }}>
+              <h2 style={{ margin: "0 0 12px", fontSize: 15, textTransform: "uppercase", letterSpacing: "0.06em" }}>Assignments</h2>
+              <div style={{ maxHeight: 380, overflow: "auto", border: `1px solid ${S.line}`, borderRadius: 6 }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                  <thead>
+                    <tr style={{ position: "sticky", top: 0, background: S.blueDeep, color: "#EAF1F7" }}>
+                      {["Student", "Intl", "Optimized", "Choice #", "Sequential", "Choice #"].map((h) => (
+                        <th key={h} style={{ textAlign: "left", padding: "8px 12px", fontWeight: 600, fontSize: 12 }}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {students.map((s, i) => {
+                      const oR = labelRank(s, result.opt[i]);
+                      const sR = labelRank(s, result.seq[i]);
+                      const col = (r) =>
+                        r === "VIOLATION" || r === "AVOID" ? S.red : r === "unlisted" ? S.amber : r >= 3 ? S.amber : S.ink;
+                      return (
+                        <tr key={i} style={{ borderTop: `1px solid ${S.line}`, background: i % 2 ? "#FAFBFC" : "#FFF" }}>
+                          <td style={{ padding: "6px 12px" }}>{s.name}</td>
+                          <td style={{ padding: "6px 12px", fontFamily: S.mono, color: s.intl ? S.blue : S.sub }}>{s.intl ? "Yes" : "No"}</td>
+                          <td style={{ padding: "6px 12px", fontFamily: S.mono }}>{fmtElective(result.opt[i])}</td>
+                          <td style={{ padding: "6px 12px", fontFamily: S.mono, color: col(oR), fontWeight: oR === 1 || oR === 2 ? 400 : 600 }}>{oR}</td>
+                          <td style={{ padding: "6px 12px", fontFamily: S.mono, color: S.sub }}>{fmtElective(result.seq[i])}</td>
+                          <td style={{ padding: "6px 12px", fontFamily: S.mono, color: col(sR) }}>{sR}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<ElectiveOptimizer />);
+</script>
+</body>
+</html>
